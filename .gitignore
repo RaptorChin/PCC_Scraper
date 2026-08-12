@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# 爬蟲輸出與本機暫存
+*.csv
+_*.html
+_*.txt
+_*.py
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
