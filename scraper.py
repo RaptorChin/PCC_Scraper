@@ -15,9 +15,10 @@ from __future__ import annotations
 import csv
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from typing import Callable, Dict, List, Optional
-from urllib.parse import urljoin
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import urllib3
@@ -37,11 +38,15 @@ MAX_PAGES = 20
 BASE_URL = "https://web.pcc.gov.tw"
 INDEX_URL = f"{BASE_URL}/prkms/tender/common/basic/indexTenderBasic"
 SEARCH_URL = f"{BASE_URL}/prkms/tender/common/basic/readTenderBasic"
+ORG_INDEX_URL = f"{BASE_URL}/prkms/tender/common/orgName/indexTenderOrgName"
+ORG_SEARCH_URL = f"{BASE_URL}/prkms/tender/common/orgName/search"
+DETAIL_URL = f"{BASE_URL}/tps/QueryTender/query/searchTenderDetail"
 PAGE_PARAM = "d-49738-p"
 
 CSV_HEADERS = [
     "項次",
     "機關名稱",
+    "單位名稱",
     "標案案號",
     "標案名稱",
     "傳輸次數",
@@ -53,7 +58,21 @@ CSV_HEADERS = [
     "詳情網址",
 ]
 
-ProgressCallback = Optional[Callable[[str], None]]
+ProgressCallback = Optional[Callable[[str, Optional[float]], None]]
+
+
+def _emit_progress(
+    callback: ProgressCallback,
+    message: str,
+    percent: Optional[float] = None,
+) -> None:
+    """回報進度；percent 為 0–100，相容僅接受訊息的旧 callback。"""
+    if not callback:
+        return
+    try:
+        callback(message, percent)
+    except TypeError:
+        callback(message)
 
 
 def _now() -> str:
@@ -79,6 +98,201 @@ def _extract_tender_name(cell) -> str:
         return m.group(1).replace(r"\"", '"').replace(r"\\", "\\")
 
     return _clean_text(cell.get_text(" ", strip=True))
+
+
+def parse_org_fields_from_detail(html: str) -> Dict[str, str]:
+    """從標案詳情頁「機關資料」區塊擷取機關名稱、單位名稱。"""
+    fields = {"機關名稱": "", "單位名稱": ""}
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.find("table", summary="機關資料")
+    if table:
+        for tr in table.find_all("tr"):
+            cells = tr.find_all("td")
+            # 一般列：標籤 + 值；或含「機關資料」列標題共 3 格
+            if len(cells) == 2:
+                label = _clean_text(cells[0].get_text())
+                value = _clean_text(cells[1].get_text())
+            elif len(cells) >= 3:
+                label = _clean_text(cells[1].get_text())
+                value = _clean_text(cells[2].get_text())
+            else:
+                continue
+            if label in fields and value:
+                fields[label] = value
+
+    # 後備：正則直接抓（避免表格結構變動）
+    if not fields["單位名稱"]:
+        m = re.search(
+            r"單位名稱</td>\s*<td[^>]*>\s*([^<]+)",
+            html,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            fields["單位名稱"] = _clean_text(m.group(1))
+    if not fields["機關名稱"]:
+        m = re.search(
+            r"機關名稱</td>\s*<td[^>]*>\s*([^<]+)",
+            html,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            fields["機關名稱"] = _clean_text(m.group(1))
+    return fields
+
+
+def _detail_url_from_selector(url: str) -> str:
+    """
+    將 /prkms/urlSelector/common/tpam?pk=xxx
+    轉成直接的詳情頁，減少中繼轉址失敗。
+    """
+    if not url:
+        return url
+    if "searchTenderDetail" in url:
+        return url
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    pk = (qs.get("pk") or qs.get("pkPmsMain") or [""])[0]
+    if pk:
+        return f"{DETAIL_URL}?pkPmsMain={pk}"
+    return url
+
+
+def _fetch_unit_fields(
+    url: str,
+    headers: Dict[str, str],
+) -> Tuple[str, Dict[str, str]]:
+    """單筆詳情頁抓取（供執行緒池呼叫）。"""
+    detail_url = _detail_url_from_selector(url)
+    empty = {"機關名稱": "", "單位名稱": ""}
+    try:
+        with requests.Session() as session:
+            session.headers.update(headers)
+            # 先暖身首頁 Cookie，再抓詳情
+            session.get(INDEX_URL, verify=False, timeout=20)
+            resp = session.get(
+                detail_url,
+                verify=False,
+                timeout=30,
+                allow_redirects=True,
+            )
+            resp.raise_for_status()
+            html = resp.content.decode("utf-8", errors="replace")
+            fields = parse_org_fields_from_detail(html)
+            # 若直連失敗再試原始 urlSelector
+            if not fields.get("單位名稱") and detail_url != url:
+                resp2 = session.get(url, verify=False, timeout=30, allow_redirects=True)
+                resp2.raise_for_status()
+                fields = parse_org_fields_from_detail(
+                    resp2.content.decode("utf-8", errors="replace")
+                )
+            return url, fields
+    except requests.RequestException:
+        return url, empty
+
+
+def enrich_rows_with_unit_name(
+    session: requests.Session,
+    rows: List[Dict[str, str]],
+    headers: Dict[str, str],
+    *,
+    progress: ProgressCallback = None,
+    local_start: float = 0.0,
+    local_end: float = 1.0,
+) -> List[Dict[str, str]]:
+    """
+    依詳情網址補上「單位名稱」（同一網址只請求一次，並行抓取）。
+    local_start / local_end：此步驟在整體進度中的比例區間（0–1）。
+    """
+    if not rows:
+        return rows
+
+    unique_urls = list(
+        dict.fromkeys(r.get("詳情網址", "") for r in rows if r.get("詳情網址"))
+    )
+    total = len(unique_urls)
+    cache: Dict[str, Dict[str, str]] = {}
+
+    if total == 0:
+        return rows
+
+    done = 0
+    # 並行抓取細節頁（上限 4），加速且較不易被單一連線卡住
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_fetch_unit_fields, u, headers) for u in unique_urls]
+        for fut in as_completed(futures):
+            url, fields = fut.result()
+            cache[url] = fields
+            done += 1
+            local_pct = local_start + done / total * (local_end - local_start)
+            unit_preview = fields.get("單位名稱") or "（無）"
+            _emit_progress(
+                progress,
+                f"讀取單位名稱（{done}/{total}）… {unit_preview}",
+                local_pct * 100,
+            )
+
+    for row in rows:
+        info = cache.get(row.get("詳情網址", ""), {})
+        unit = (info.get("單位名稱") or "").strip()
+        # 若詳情頁單位名稱空白，後備填入機關名稱，避免欄位全空
+        row["單位名稱"] = unit or row.get("機關名稱", "")
+
+    return rows
+
+
+def search_org_names(keyword: str, progress: ProgressCallback = None) -> List[Dict[str, str]]:
+    """
+    查詢採購網「機關名稱」關鍵字，回傳 [{機關代碼, 機關名稱}, ...]。
+    """
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return []
+
+    _emit_progress(progress, f"正在查詢機關「{keyword}」…", None)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Referer": ORG_INDEX_URL,
+    }
+
+    with requests.Session() as session:
+        session.get(ORG_INDEX_URL, headers=headers, verify=False, timeout=30)
+        resp = session.post(
+            ORG_SEARCH_URL,
+            headers=headers,
+            data={"keyWord": keyword},
+            verify=False,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        html = resp.content.decode("utf-8", errors="replace")
+
+    soup = BeautifulSoup(html, "html.parser")
+    results: List[Dict[str, str]] = []
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+        org_id = _clean_text(tds[0].get_text())
+        org_name = _clean_text(tds[1].get_text())
+        # 過濾表頭與導覽列雜訊
+        if not org_id or not org_name:
+            continue
+        if org_id in ("機關代碼", "查詢"):
+            continue
+        if "查詢出" in org_id or "筆機關" in org_id:
+            continue
+        # 機關代碼型態大致為數字點號或字母開頭
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.]*$", org_id):
+            continue
+        results.append({"機關代碼": org_id, "機關名稱": org_name})
+
+    _emit_progress(progress, f"找到 {len(results)} 個機關", None)
+    return results
 
 
 def _extract_case_no(cell) -> str:
@@ -141,6 +355,7 @@ def parse_result_rows(html: str) -> List[Dict[str, str]]:
             {
                 "項次": _clean_text(tds[0].get_text()),
                 "機關名稱": _clean_text(tds[1].get_text()),
+                "單位名稱": "",
                 "標案案號": _extract_case_no(tds[2]),
                 "標案名稱": tender_name,
                 "傳輸次數": _clean_text(tds[3].get_text()),
@@ -181,6 +396,8 @@ def query_agency_tenders(
     *,
     strict: bool = STRICT_AGENCY_MATCH,
     progress: ProgressCallback = None,
+    agency_index: int = 0,
+    agency_total: int = 1,
 ) -> List[Dict[str, str]]:
     """
     查詢單一機關「等標期內」招標公告，回傳結構化清單。
@@ -190,11 +407,11 @@ def query_agency_tenders(
     if not agency_name:
         return []
 
-    def log(msg: str) -> None:
-        if progress:
-            progress(msg)
+    def report(msg: str, local_pct: float) -> None:
+        overall = ((agency_index + local_pct) / max(agency_total, 1)) * 100
+        _emit_progress(progress, msg, overall)
 
-    log(f"[{_now()}] 查詢「{agency_name}」等標期內招標公告…")
+    report(f"[{_now()}] 查詢「{agency_name}」等標期內招標公告…", 0.0)
 
     headers = {
         "User-Agent": (
@@ -206,10 +423,12 @@ def query_agency_tenders(
     }
 
     all_rows: List[Dict[str, str]] = []
+    filtered: List[Dict[str, str]] = []
 
     with requests.Session() as session:
         index_resp = session.get(INDEX_URL, headers=headers, verify=False, timeout=30)
         index_resp.raise_for_status()
+        report("已連線，正在查詢標案列表…", 0.05)
 
         total_count: Optional[int] = None
 
@@ -228,14 +447,19 @@ def query_agency_tenders(
             if total_count is None:
                 total_count = parse_total_count(html)
                 if total_count is not None:
-                    log(f"官網共 {total_count} 筆（關鍵字：{agency_name}）")
+                    report(f"官網共 {total_count} 筆（關鍵字：{agency_name}）", 0.1)
 
             page_rows = parse_result_rows(html)
             if not page_rows:
                 break
 
             all_rows.extend(page_rows)
-            log(f"已擷取第 {page} 頁：{len(page_rows)} 筆")
+
+            if total_count and total_count > 0:
+                page_pct = 0.1 + min(0.55, len(all_rows) / total_count * 0.55)
+            else:
+                page_pct = 0.1 + min(0.55, page / MAX_PAGES * 0.55)
+            report(f"已擷取第 {page} 頁：{len(page_rows)} 筆", page_pct)
 
             if total_count is not None and len(all_rows) >= total_count:
                 break
@@ -244,14 +468,30 @@ def query_agency_tenders(
 
             time.sleep(1)
 
-    filtered = filter_by_agency(all_rows, agency_name, strict=strict)
-    if strict and len(filtered) != len(all_rows):
-        log(f"嚴格比對後保留 {len(filtered)} 筆")
+        filtered = filter_by_agency(all_rows, agency_name, strict=strict)
+        if strict and len(filtered) != len(all_rows):
+            report(f"嚴格比對後保留 {len(filtered)} 筆", 0.68)
+
+        if filtered:
+            def enrich_progress(msg: str, pct: Optional[float]) -> None:
+                if pct is None:
+                    report(msg, 0.7)
+                else:
+                    report(msg, 0.7 + (pct / 100) * 0.28)
+
+            enrich_rows_with_unit_name(
+                session,
+                filtered,
+                headers,
+                progress=enrich_progress,
+                local_start=0.0,
+                local_end=1.0,
+            )
 
     for idx, row in enumerate(filtered, start=1):
         row["項次"] = str(idx)
 
-    log(f"「{agency_name}」完成：{len(filtered)} 筆")
+    report(f"「{agency_name}」完成：{len(filtered)} 筆", 1.0)
     return filtered
 
 
@@ -268,11 +508,14 @@ def query_multiple_agencies(
     results: Dict[str, List[Dict[str, str]]] = {}
     cleaned = [a.strip() for a in agencies if a and a.strip()]
 
+    total = len(cleaned)
     for i, agency in enumerate(cleaned):
         results[agency] = query_agency_tenders(
             agency,
             strict=strict,
             progress=progress,
+            agency_index=i,
+            agency_total=total,
         )
         if i < len(cleaned) - 1:
             time.sleep(interval_sec)
@@ -301,7 +544,10 @@ def save_to_csv(rows: List[Dict[str, str]], agency_name: str, directory: str = "
 def fetch_pcc_data(agency_name: str) -> None:
     """相容舊介面：查詢並輸出 CSV（命令列用）。"""
     try:
-        rows = query_agency_tenders(agency_name, progress=print)
+        rows = query_agency_tenders(
+            agency_name,
+            progress=lambda msg, pct=None: print(msg if pct is None else f"{msg} ({pct:.0f}%)"),
+        )
         if not rows:
             print(
                 f"目前沒有符合「{agency_name}」且在等標期內的招標案件。"

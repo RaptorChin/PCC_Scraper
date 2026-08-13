@@ -12,6 +12,11 @@ _*.html
 _*.txt
 _*.py
 
+# PyInstaller
+build/
+dist/
+*.spec
+
 # IDE / OS
 .idea/
 .vscode/
